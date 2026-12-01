@@ -33,6 +33,9 @@ import subprocess
 import sys
 import ctypes
 import secrets
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any, TextIO
 
 DEPENDENCIES = {
 	"pygame": "pygame-ce",
@@ -71,7 +74,7 @@ UPDATE_FILE: pathlib.Path = SCRIPT_PATH.with_suffix(SCRIPT_PATH.suffix + ".new")
 
 GITHUB_OWNER: str = "Nobody0163"
 GITHUB_REPOSITORY: str = "minecraft-launcher"
-LAUNCHER_VERSION: str = "1.3.8"
+LAUNCHER_VERSION: str = "1.3.9"
 GITHUB_RELEASE_API_URL: str = (
 	f"https://api.github.com/repos/{GITHUB_OWNER}/"
 	f"{GITHUB_REPOSITORY}/releases/latest"
@@ -87,6 +90,8 @@ JAVA_RUNTIME_MANIFEST_URL: str = (
 
 SESSION: requests.Session = requests.Session()
 SESSION.headers.update({"User-Agent": "CustomMinecraftLauncher/1.0"})
+DOWNLOAD_SESSION_LOCAL: threading.local = threading.local()
+DOWNLOAD_WORKERS: int = 8
 
 WIDTH: int = 900
 HEIGHT: int = 650
@@ -120,7 +125,7 @@ SELECTED_VERSION: str = ""
 USERNAME: str = "NO USERNAME SET"
 USERNAME_ACTIVE: bool = False
 USERNAME_SELECT_ALL: bool = False
-USERNAME_RECT: pygame.Rect = pygame.Rect(70, 250, 420, 42)
+USERNAME_RECT: pygame.Rect = pygame.Rect(70, 275, 420, 42)
 CURRENT_TAB: str = "launch"
 VERSION_FILTER: str = "release"
 INSTALL_LOADER: str = "vanilla"
@@ -147,6 +152,7 @@ STATUS: str = "Loading Minecraft versions..."
 STATUS_COLOR: tuple[int, int, int] = TEXT
 PROGRESS: float = 0.0
 BUSY: bool = False
+GAME_RUNNING: bool = False
 SHOULD_QUIT: bool = False
 
 DEFAULT_LAUNCH_OPTIONS: dict = {
@@ -322,6 +328,7 @@ def SetInstanceVersion(version_id: str, instance_id: str | None = None) -> None:
 	SaveInstances()
 
 
+
 def CheckForUpdates() -> bool:
 	try:
 		response: requests.Response = SESSION.get(
@@ -351,6 +358,7 @@ def CheckForUpdates() -> bool:
 			(item for item in assets if item.get("name") == SCRIPT_PATH.name),
 			None,
 		)
+
 		if asset is None:
 			print(
 				f"Update {release_version} is available, but the release "
@@ -358,11 +366,26 @@ def CheckForUpdates() -> bool:
 			)
 			return False
 
+		commit_message: str = "Commit message unavailable."
+		try:
+			commit_response: requests.Response = SESSION.get(
+				f"https://api.github.com/repos/{GITHUB_OWNER}/"
+				f"{GITHUB_REPOSITORY}/commits/{release['tag_name']}",
+				timeout=(3, 5),
+				headers={"Accept": "application/vnd.github+json"},
+			)
+			commit_response.raise_for_status()
+			commit: dict = commit_response.json()
+			commit_message = commit["commit"]["message"]
+		except Exception as exception:
+			print(f"Could not fetch release commit message: {exception}")
+
 		result: int = ctypes.windll.user32.MessageBoxW(
 			0,
 			f"A new launcher update is available!\n\n"
 			f"Current version: {LAUNCHER_VERSION}\n"
 			f"New version: {release_version}\n\n"
+			f"Latest commit:\n{commit_message}\n\n"
 			f"Would you like to install it now?",
 			"Minecraft Launcher Update",
 			0x04 | 0x20,
@@ -577,9 +600,14 @@ def SetStatus(
 	if progress is not None:
 		PROGRESS = max(0.0, min(1.0, progress))
 
-	pygame.event.pump()
-	DrawInterface()
-	pygame.display.flip()
+
+def GetDownloadSession() -> requests.Session:
+	session: requests.Session | None = getattr(DOWNLOAD_SESSION_LOCAL, "session", None)
+	if session is None:
+		session = requests.Session()
+		session.headers.update(SESSION.headers)
+		DOWNLOAD_SESSION_LOCAL.session = session
+	return session
 
 
 def DownloadFile(
@@ -596,17 +624,15 @@ def DownloadFile(
 			return
 
 	path.parent.mkdir(parents=True, exist_ok=True)
-
-	response: requests.Response = SESSION.get(
+	temp_path: pathlib.Path = path.with_suffix(path.suffix + ".part")
+	response: requests.Response = GetDownloadSession().get(
 		url,
 		stream=True,
 		timeout=(15, 60),
 	)
-	response.raise_for_status()
-
-	temp_path: pathlib.Path = path.with_suffix(path.suffix + ".part")
 
 	try:
+		response.raise_for_status()
 		with temp_path.open("wb") as file:
 			for chunk in response.iter_content(chunk_size=1024 * 1024):
 				if chunk:
@@ -624,7 +650,38 @@ def DownloadFile(
 			temp_path.unlink()
 
 
-def GetJson(url: str) -> dict | list:
+def DownloadFiles(
+	downloads: list[tuple[str, pathlib.Path, str | None]],
+	status_message: str,
+	progress_start: float = 0.0,
+	progress_end: float = 1.0,
+) -> None:
+	if not downloads:
+		return
+
+	unique_downloads: dict[str, tuple[str, pathlib.Path, str | None]] = {}
+	for url, path, sha1 in downloads:
+		key: str = os.path.normcase(str(path.resolve()))
+		unique_downloads[key] = (url, path, sha1)
+	downloads = list(unique_downloads.values())
+
+	total: int = len(downloads)
+	completed: int = 0
+	SetStatus(f"{status_message}: 0/{total}", progress=progress_start)
+
+	with ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as executor:
+		futures = [
+			executor.submit(DownloadFile, url, path, sha1)
+			for url, path, sha1 in downloads
+		]
+		for future in as_completed(futures):
+			future.result()
+			completed += 1
+			progress: float = progress_start + (progress_end - progress_start) * completed / total
+			SetStatus(f"{status_message}: {completed}/{total}", progress=progress)
+
+
+def GetJson(url: str) -> Any:
 	response: requests.Response = SESSION.get(url, timeout=30)
 	response.raise_for_status()
 	return response.json()
@@ -825,14 +882,24 @@ def InstallFabric(version: dict, instance_id: str | None = None) -> None:
 		profile_dir.mkdir(parents=True, exist_ok=True)
 
 		libraries: list[dict] = profile.get("libraries", [])
-		total_libraries: int = max(1, len(libraries))
+		fabric_downloads: list[tuple[str, pathlib.Path, str | None]] = []
+		for library in libraries:
+			if not IsRuleAllowed(library.get("rules")):
+				continue
+			artifact: dict | None = library.get("downloads", {}).get("artifact")
+			relative_path: pathlib.Path | None = GetLibraryPath(library)
+			if relative_path is None:
+				continue
+			if artifact is not None:
+				url: str = artifact["url"]
+				sha1: str | None = artifact.get("sha1")
+			else:
+				repository: str = library.get("url", "https://maven.fabricmc.net/")
+				url = repository.rstrip("/") + "/" + relative_path.as_posix()
+				sha1 = None
+			fabric_downloads.append((url, LIBRARIES_DIR / relative_path, sha1))
 
-		for index, library in enumerate(libraries):
-			SetStatus(
-				f"Downloading Fabric library {index + 1}/{total_libraries}",
-				progress=0.1 + 0.8 * (index + 1) / total_libraries,
-			)
-			DownloadLibrary(library)
+		DownloadFiles(fabric_downloads, "Downloading Fabric libraries", 0.1, 0.9)
 
 		profile_path: pathlib.Path = profile_dir / f"{profile_id}.json"
 		profile_path.write_text(
@@ -870,81 +937,54 @@ def InstallVersion(version: dict, instance_id: str | None = None) -> None:
 			encoding="utf-8",
 		)
 
-		# Download the client JAR.
+		# Download the client JAR, libraries, and native archives concurrently.
 		client_info: dict = version_json["downloads"]["client"]
-
-		SetStatus("Downloading Minecraft client...", progress=0.02)
-
-		DownloadFile(
+		download_jobs: list[tuple[str, pathlib.Path, str | None]] = [(
 			client_info["url"],
 			version_dir / f"{version_id}.jar",
 			client_info.get("sha1"),
-		)
-
-		# Download libraries and extract Windows native libraries.
+		)]
+		native_paths: list[pathlib.Path] = []
 		libraries: list[dict] = version_json.get("libraries", [])
-		total_libraries: int = max(1, len(libraries))
 
-		for index, library in enumerate(libraries):
+		for library in libraries:
 			if not IsRuleAllowed(library.get("rules")):
 				continue
-
 			downloads: dict = library.get("downloads", {})
 			artifact: dict | None = downloads.get("artifact")
-
 			if artifact is not None:
-				relative_path: pathlib.Path = pathlib.Path(artifact["path"])
-
-				SetStatus(
-					f"Downloading library {index + 1}/{total_libraries}",
-					progress=0.05 + 0.25 * (index + 1) / total_libraries,
-				)
-
-				DownloadFile(
+				download_jobs.append((
 					artifact["url"],
-					LIBRARIES_DIR / relative_path,
+					LIBRARIES_DIR / pathlib.Path(artifact["path"]),
 					artifact.get("sha1"),
-				)
+				))
 
 			classifier_name: str | None = GetNativeClassifier(library)
 			if classifier_name is None:
 				continue
-
-			classifiers: dict = downloads.get("classifiers", {})
-			native_artifact: dict | None = classifiers.get(classifier_name)
-
+			native_artifact: dict | None = downloads.get("classifiers", {}).get(classifier_name)
 			if native_artifact is None:
 				continue
-
-			native_path: pathlib.Path = (
-				LIBRARIES_DIR / pathlib.Path(native_artifact["path"])
-			)
-
-			SetStatus(
-				f"Downloading native library {index + 1}/{total_libraries}",
-				progress=0.05 + 0.25 * (index + 1) / total_libraries,
-			)
-
-			DownloadFile(
+			native_path: pathlib.Path = LIBRARIES_DIR / pathlib.Path(native_artifact["path"])
+			native_paths.append(native_path)
+			download_jobs.append((
 				native_artifact["url"],
 				native_path,
 				native_artifact.get("sha1"),
-			)
+			))
 
-			native_dir: pathlib.Path = NATIVES_DIR / version_id
+		DownloadFiles(download_jobs, "Downloading Minecraft files", 0.02, 0.30)
+
+		# Extract native archives after every download has completed.
+		native_dir: pathlib.Path = NATIVES_DIR / version_id
+		for native_path in native_paths:
 			native_dir.mkdir(parents=True, exist_ok=True)
-
 			with zipfile.ZipFile(native_path) as archive:
 				for member in archive.infolist():
 					if member.is_dir() or member.filename.startswith("META-INF/"):
 						continue
-
-					target: pathlib.Path = (
-						native_dir / pathlib.PurePosixPath(member.filename)
-					)
-
+					target: pathlib.Path = native_dir / pathlib.PurePosixPath(member.filename)
 					target.parent.mkdir(parents=True, exist_ok=True)
-
 					with archive.open(member) as source, target.open("wb") as dest:
 						shutil.copyfileobj(source, dest)
 
@@ -969,27 +1009,17 @@ def InstallVersion(version: dict, instance_id: str | None = None) -> None:
 		)
 
 		objects: dict = asset_index.get("objects", {})
-		total_assets: int = max(1, len(objects))
-
-		for index, (name, metadata) in enumerate(objects.items()):
+		asset_downloads: list[tuple[str, pathlib.Path, str | None]] = []
+		for metadata in objects.values():
 			file_hash: str = metadata["hash"]
-
-			object_path: pathlib.Path = (
-				ASSETS_DIR / "objects" / file_hash[:2] / file_hash
-			)
-
-			DownloadFile(
-				f"https://resources.download.minecraft.net/"
-				f"{file_hash[:2]}/{file_hash}",
+			object_path: pathlib.Path = ASSETS_DIR / "objects" / file_hash[:2] / file_hash
+			asset_downloads.append((
+				f"https://resources.download.minecraft.net/{file_hash[:2]}/{file_hash}",
 				object_path,
 				file_hash,
-			)
+			))
 
-			if index % 20 == 0 or index + 1 == total_assets:
-				SetStatus(
-					f"Downloading assets: {index + 1}/{len(objects)}",
-					progress=0.32 + 0.63 * (index + 1) / total_assets,
-				)
+		DownloadFiles(asset_downloads, "Downloading assets", 0.32, 0.95)
 
 		SetInstanceVersion(version_id, instance_id)
 
@@ -1233,31 +1263,21 @@ def InstallJavaRuntime(version_json: dict) -> pathlib.Path:
 			raise RuntimeError(f"Invalid Java runtime path: {relative_name}")
 		target.mkdir(parents=True, exist_ok=True)
 
-	total_files: int = max(1, sum(1 for item in files.values() if item.get("type") == "file"))
-	downloaded_files: int = 0
-
+	java_downloads: list[tuple[str, pathlib.Path, str | None]] = []
 	for relative_name, metadata in files.items():
-		file_type: str = metadata.get("type", "")
-		if file_type != "file":
+		if metadata.get("type") != "file":
 			# Windows does not need the symbolic links listed in Mojang's manifest.
 			continue
-
-		target = (runtime_dir / pathlib.PurePosixPath(relative_name)).resolve()
+		target: pathlib.Path = (runtime_dir / pathlib.PurePosixPath(relative_name)).resolve()
 		if not target.is_relative_to(runtime_dir.resolve()):
 			raise RuntimeError(f"Invalid Java runtime path: {relative_name}")
-
 		target.parent.mkdir(parents=True, exist_ok=True)
 		raw_download: dict | None = metadata.get("downloads", {}).get("raw")
 		if raw_download is None:
 			raise RuntimeError(f"Missing download information for Java runtime file: {relative_name}")
+		java_downloads.append((raw_download["url"], target, raw_download.get("sha1")))
 
-		DownloadFile(raw_download["url"], target, raw_download.get("sha1"))
-		downloaded_files += 1
-		if downloaded_files % 10 == 0 or downloaded_files == total_files:
-			SetStatus(
-				f"Downloading Java runtime: {downloaded_files}/{total_files}",
-				progress=downloaded_files / total_files,
-			)
+	DownloadFiles(java_downloads, "Downloading Java runtime")
 
 	java_path = java_dir / "java.exe"
 	if not java_path.is_file():
@@ -1270,7 +1290,7 @@ def InstallJavaRuntime(version_json: dict) -> pathlib.Path:
 
 
 def LaunchCurrentInstall() -> None:
-	global BUSY
+	global BUSY, GAME_RUNNING
 
 	try:
 		instance: dict | None = GetSelectedInstance()
@@ -1450,20 +1470,104 @@ def LaunchCurrentInstall() -> None:
 		print("Classpath:", classpath_argument)
 		print("Command:", command)
 
-		BUSY = True
+		log_dir: pathlib.Path = instance_dir / "logs"
+		log_dir.mkdir(parents=True, exist_ok=True)
 
-		subprocess.Popen(
-			command,
-			cwd=instance_dir,
-		)
+		log_path: pathlib.Path = log_dir / "launcher-latest.log"
+		launch_time: float = time.time()
+		log_file = log_path.open("w", encoding="utf-8", errors="replace")
 
+		try:
+			process: subprocess.Popen = subprocess.Popen(
+				command,
+				cwd=instance_dir,
+				stdout=subprocess.PIPE,
+				stderr=subprocess.STDOUT,
+				text=True,
+				encoding="utf-8",
+				errors="replace",
+				bufsize=1,
+				creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+			)
+		except Exception:
+			log_file.close()
+			raise
+
+		GAME_RUNNING = True
 		SetStatus(f"Launched {instance['name']} ({version_id}).", ACCENT)
+
+		threading.Thread(
+			target=MonitorGameProcess,
+			args=(process, log_file, instance["name"], instance_dir, launch_time),
+			daemon=True,
+		).start()
 
 	except Exception as exception:
 		SetStatus(f"Launch failed: {exception}", ERROR)
 
 	finally:
 		BUSY = False
+
+def MonitorGameProcess(
+	process: subprocess.Popen,
+	log_file: TextIO,
+	instance_name: str,
+	instance_dir: pathlib.Path,
+	launch_time: float,
+) -> None:
+	global GAME_RUNNING
+
+	try:
+		if process.stdout is not None:
+			for line in process.stdout:
+				sys.stdout.write(line)
+				sys.stdout.flush()
+				log_file.write(line)
+				log_file.flush()
+			process.stdout.close()
+
+		exit_code: int = process.wait()
+	except Exception as exception:
+		SetStatus(f"Could not monitor Minecraft: {exception}", ERROR)
+		return
+	finally:
+		log_file.close()
+		GAME_RUNNING = False
+
+	if exit_code == 0:
+		SetStatus(f"{instance_name} closed normally.", ACCENT)
+		return
+
+	crash_reports_dir: pathlib.Path = instance_dir / "crash-reports"
+	crash_report: pathlib.Path | None = None
+	if crash_reports_dir.is_dir():
+		try:
+			crash_reports: list[pathlib.Path] = [
+				path for path in crash_reports_dir.glob("*.txt")
+				if path.is_file() and path.stat().st_mtime >= launch_time - 2
+			]
+			if crash_reports:
+				crash_report = max(crash_reports, key=lambda path: path.stat().st_mtime)
+		except OSError:
+			pass
+
+	log_path: pathlib.Path = instance_dir / "logs" / "launcher-latest.log"
+	message: str = (
+		"Minecraft exited unexpectedly.\n\n"
+		f"Instance: {instance_name}\n"
+		f"Exit code: {exit_code}\n\n"
+	)
+	if crash_report is not None:
+		message += f"Crash report:\n{crash_report}\n\n"
+	else:
+		message += "No new crash report was found.\n\n"
+	message += f"Game log:\n{log_path}"
+
+	SetStatus(f"{instance_name} exited with code {exit_code}. Check its log.", ERROR)
+	try:
+		ctypes.windll.user32.MessageBoxW(0, message, "Minecraft exited unexpectedly", 0x10)
+	except (AttributeError, OSError):
+		print(message, file=sys.stderr)
 
 
 def StartBackgroundTask(target, *args) -> None:
@@ -1540,7 +1644,6 @@ def DrawInterface() -> None:
 		DrawText("Launch the selected Minecraft instance.", 57, 218, FONT, MUTED)
 		DrawText("Username", 70, 250, SMALL_FONT, MUTED)
 		DrawInputField(USERNAME_RECT, USERNAME, ACTIVE_FIELD == "username", field_id="username")
-		DrawText("Your username is saved automatically.", 70, 302, SMALL_FONT, MUTED)
 
 		pygame.draw.rect(SCREEN, (23, 28, 37), pygame.Rect(555, 235, 270, 125), border_radius=8)
 		DrawText("SELECTED INSTANCE", 575, 250, SMALL_FONT, MUTED)
@@ -1553,7 +1656,7 @@ def DrawInterface() -> None:
 			DrawText(f"RAM: {mem_min} – {mem_max}", 575, 328, SMALL_FONT, MUTED)
 
 		launch_rect: pygame.Rect = pygame.Rect(70, 375, 755, 54)
-		DrawButton(launch_rect, "Launch Minecraft", not BUSY and bool(instance and instance.get("version_id")))
+		DrawButton(launch_rect, "Launch Minecraft", not BUSY and not GAME_RUNNING and bool(instance and instance.get("version_id")))
 
 	elif CURRENT_TAB == "options":
 		instance: dict | None = GetSelectedInstance()
@@ -1586,9 +1689,9 @@ def DrawInterface() -> None:
 
 	elif CURRENT_TAB == "install":
 		DrawText("Install Minecraft", 50, 169, TITLE_FONT)
-		selected_instance: dict | None = GetSelectedInstance()
+		selected_instance_data: dict | None = GetSelectedInstance()
 		DrawText(
-			f"Installing will update: {selected_instance['name'] if selected_instance else 'No instance selected'}",
+			f"Installing will update: {selected_instance_data['name'] if selected_instance_data else 'No instance selected'}",
 			52, 205, FONT, MUTED,
 		)
 
@@ -1695,14 +1798,14 @@ def DrawInterface() -> None:
 			if y + 43 < instance_list_rect.top or y > instance_list_rect.bottom:
 				continue
 			row: pygame.Rect = pygame.Rect(55, y, 765, 42)
-			selected_instance: bool = instance["id"] == SELECTED_INSTANCE_ID
-			if selected_instance:
+			is_selected_instance: bool = instance["id"] == SELECTED_INSTANCE_ID
+			if is_selected_instance:
 				pygame.draw.rect(SCREEN, (43, 91, 70), row, border_radius=6)
 			elif row.collidepoint(pygame.mouse.get_pos()):
 				pygame.draw.rect(SCREEN, BUTTON, row, border_radius=6)
-			DrawText(instance["name"][:36], 68, row.centery - 8, FONT, TEXT if selected_instance else MUTED, "midleft")
+			DrawText(instance["name"][:36], 68, row.centery - 8, FONT, TEXT if is_selected_instance else MUTED, "midleft")
 			DrawText(instance.get("version_id") or "No version installed", 68, row.centery + 11, SMALL_FONT, MUTED, "midleft")
-			DrawText("Selected" if selected_instance else "Select", 625, row.centery, SMALL_FONT, ACCENT if selected_instance else MUTED, "midright")
+			DrawText("Selected" if is_selected_instance else "Select", 625, row.centery, SMALL_FONT, ACCENT if is_selected_instance else MUTED, "midright")
 			DrawButton(pygame.Rect(665, y + 5, 145, 32), "Open folder")
 		SCREEN.set_clip(clip_rect)
 		DrawButton(pygame.Rect(650, 493, 175, 36), "Delete selected", len(INSTANCES) > 1 and not BUSY)
@@ -2026,7 +2129,7 @@ def Main() -> None:
 					ACTIVE_FIELD = ""
 					INSTANCE_NAME_ACTIVE = False
 					pygame.key.stop_text_input()
-					if pygame.Rect(70, 375, 755, 54).collidepoint(mouse_pos) and not BUSY:
+					if pygame.Rect(70, 375, 755, 54).collidepoint(mouse_pos) and not BUSY and not GAME_RUNNING:
 						StartBackgroundTask(LaunchCurrentInstall)
 
 				elif CURRENT_TAB == "options":
