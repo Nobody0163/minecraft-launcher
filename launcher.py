@@ -69,12 +69,13 @@ INSTANCES_FILE: pathlib.Path = BASE_DIR / "instances.json"
 SELECTED_INSTANCE_FILE: pathlib.Path = BASE_DIR / "selected_instance.txt"
 CURRENT_VERSION_FILE: pathlib.Path = BASE_DIR / "current_version.txt"
 USERNAME_FILE: pathlib.Path = BASE_DIR / "username.txt"
+LAUNCHER_SETTINGS_FILE: pathlib.Path = BASE_DIR / "launcher_settings.json"
 SCRIPT_PATH: pathlib.Path = pathlib.Path(__file__).resolve()
 UPDATE_FILE: pathlib.Path = SCRIPT_PATH.with_suffix(SCRIPT_PATH.suffix + ".new")
 
 GITHUB_OWNER: str = "Nobody0163"
 GITHUB_REPOSITORY: str = "minecraft-launcher"
-LAUNCHER_VERSION: str = "1.3.9"
+LAUNCHER_VERSION: str = "1.3.10"
 GITHUB_RELEASE_API_URL: str = (
 	f"https://api.github.com/repos/{GITHUB_OWNER}/"
 	f"{GITHUB_REPOSITORY}/releases/latest"
@@ -112,11 +113,17 @@ SCREEN: pygame.Surface = pygame.display.set_mode((WIDTH, HEIGHT))
 pygame.display.set_caption("Minecraft Launcher")
 
 CLOCK: pygame.time.Clock = pygame.time.Clock()
-FONT: pygame.font.Font = pygame.font.Font("C:/Windows/Fonts/segoeui.ttf", 16)
-SMALL_FONT: pygame.font.Font = pygame.font.Font("C:/Windows/Fonts/segoeui.ttf", 13)
-MEDIUM_FONT: pygame.font.Font = pygame.font.Font("C:/Windows/Fonts/seguisb.ttf", 18)
-TITLE_FONT: pygame.font.Font = pygame.font.Font("C:/Windows/Fonts/seguisb.ttf", 30)
-BUTTON_FONT: pygame.font.Font = pygame.font.Font("C:/Windows/Fonts/seguisb.ttf", 16)
+
+DEFAULT_FONT_PATH: str = "C:/Windows/Fonts/segoeui.ttf"
+DEFAULT_SEMIBOLD_FONT_PATH: str = "C:/Windows/Fonts/seguisb.ttf"
+FONT_SIZE_SCALE: float = 1.0
+CUSTOM_FONT_PATH: pathlib.Path | None = None
+
+FONT: pygame.font.Font = pygame.font.Font(DEFAULT_FONT_PATH, 16)
+SMALL_FONT: pygame.font.Font = pygame.font.Font(DEFAULT_FONT_PATH, 13)
+MEDIUM_FONT: pygame.font.Font = pygame.font.Font(DEFAULT_SEMIBOLD_FONT_PATH, 18)
+TITLE_FONT: pygame.font.Font = pygame.font.Font(DEFAULT_SEMIBOLD_FONT_PATH, 30)
+BUTTON_FONT: pygame.font.Font = pygame.font.Font(DEFAULT_SEMIBOLD_FONT_PATH, 16)
 
 MANIFEST: dict = {}
 VERSIONS: list[dict] = []
@@ -599,6 +606,129 @@ def SetStatus(
 
 	if progress is not None:
 		PROGRESS = max(0.0, min(1.0, progress))
+
+
+def ApplyLauncherFont(font_path: pathlib.Path | None) -> None:
+	global FONT, SMALL_FONT, MEDIUM_FONT, TITLE_FONT, BUTTON_FONT
+	global FONT_SIZE_SCALE, CUSTOM_FONT_PATH
+
+	if font_path is None:
+		regular_path: str = DEFAULT_FONT_PATH
+		semibold_path: str = DEFAULT_SEMIBOLD_FONT_PATH
+		FONT_SIZE_SCALE = 1.0
+		CUSTOM_FONT_PATH = None
+	else:
+		regular_path = str(font_path)
+		semibold_path = str(font_path)
+
+		default_sample: pygame.font.Font = pygame.font.Font(DEFAULT_FONT_PATH, 100)
+		custom_sample: pygame.font.Font = pygame.font.Font(regular_path, 100)
+		sample_text: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+		default_width: int = default_sample.size(sample_text)[0]
+		custom_width: int = custom_sample.size(sample_text)[0]
+		default_height: int = default_sample.get_height()
+		custom_height: int = custom_sample.get_height()
+
+		width_scale: float = default_width / max(1, custom_width)
+		height_scale: float = default_height / max(1, custom_height)
+		FONT_SIZE_SCALE = max(0.55, min(1.35, min(width_scale, height_scale)))
+		CUSTOM_FONT_PATH = font_path
+
+	def ScaledFont(path: str, size: int) -> pygame.font.Font:
+		return pygame.font.Font(path, max(8, round(size * FONT_SIZE_SCALE)))
+
+	FONT = ScaledFont(regular_path, 16)
+	SMALL_FONT = ScaledFont(regular_path, 13)
+	MEDIUM_FONT = ScaledFont(semibold_path, 18)
+	TITLE_FONT = ScaledFont(semibold_path, 30)
+	BUTTON_FONT = ScaledFont(semibold_path, 16)
+
+
+def SaveLauncherSettings() -> None:
+	settings: dict[str, str] = {}
+	if CUSTOM_FONT_PATH is not None:
+		settings["font_path"] = CUSTOM_FONT_PATH.name
+	LAUNCHER_SETTINGS_FILE.write_text(
+		json.dumps(settings, indent=2),
+		encoding="utf-8",
+	)
+
+
+def LoadLauncherSettings() -> None:
+	if not LAUNCHER_SETTINGS_FILE.is_file():
+		return
+
+	try:
+		settings: dict = json.loads(LAUNCHER_SETTINGS_FILE.read_text(encoding="utf-8"))
+		font_name: str = settings.get("font_path", "")
+		if not font_name:
+			return
+
+		font_path: pathlib.Path = (BASE_DIR / font_name).resolve()
+		if font_path.parent != BASE_DIR.resolve() or not font_path.is_file():
+			raise FileNotFoundError("The configured launcher font could not be found.")
+
+		ApplyLauncherFont(font_path)
+	except Exception as exception:
+		ApplyLauncherFont(None)
+		SetStatus(f"Could not load custom font: {exception}", ERROR)
+
+
+def ChooseLauncherFont() -> None:
+	import tkinter as tk
+	from tkinter import filedialog
+
+	root: tk.Tk = tk.Tk()
+	root.withdraw()
+	root.attributes("-topmost", True)
+	try:
+		selected_file: str = filedialog.askopenfilename(
+			parent=root,
+			title="Choose launcher font",
+			filetypes=[
+				("Font files", "*.ttf *.otf"),
+				("TrueType fonts", "*.ttf"),
+				("OpenType fonts", "*.otf"),
+			],
+		)
+	finally:
+		root.destroy()
+
+	if not selected_file:
+		return
+
+	source: pathlib.Path = pathlib.Path(selected_file)
+	if source.suffix.lower() not in (".ttf", ".otf"):
+		SetStatus("Please select a .ttf or .otf font file.", ERROR)
+		return
+
+	try:
+		ASSETS_DIR.mkdir(parents=True, exist_ok=True)
+		target: pathlib.Path = BASE_DIR / f"launcher_font{source.suffix.lower()}"
+		test_font: pygame.font.Font = pygame.font.Font(str(source), 16)
+		if test_font.get_height() <= 0:
+			raise ValueError("The selected file does not contain a usable font.")
+
+		shutil.copy2(source, target)
+		ApplyLauncherFont(target)
+		SaveLauncherSettings()
+		SetStatus(f"Launcher font changed to {source.name}.", ACCENT)
+	except Exception as exception:
+		SetStatus(f"Could not use that font: {exception}", ERROR)
+
+
+def ResetLauncherFont() -> None:
+	global CUSTOM_FONT_PATH
+
+	old_path: pathlib.Path | None = CUSTOM_FONT_PATH
+	ApplyLauncherFont(None)
+	SaveLauncherSettings()
+	if old_path is not None and old_path.is_file():
+		try:
+			old_path.unlink()
+		except OSError:
+			pass
+	SetStatus("Launcher font reset to default.", ACCENT)
 
 
 def GetDownloadSession() -> requests.Session:
@@ -1607,6 +1737,8 @@ def DrawInterface() -> None:
 		]
 	elif CURRENT_TAB == "instances":
 		input_rects = [INSTANCE_NAME_RECT]
+	elif CURRENT_TAB == "settings":
+		input_rects = []
 
 	if any(rect.collidepoint(mouse_pos) for rect in input_rects):
 		pygame.mouse.set_cursor(pygame.SYSTEM_CURSOR_IBEAM)
@@ -1626,6 +1758,7 @@ def DrawInterface() -> None:
 		"instances": pygame.Rect(295, 103, 130, 42),
 		"options": pygame.Rect(430, 103, 130, 42),
 		"mods": pygame.Rect(565, 103, 130, 42),
+		"settings": pygame.Rect(700, 103, 130, 42),
 	}
 	for tab_name, rect in tab_rects.items():
 		selected: bool = CURRENT_TAB == tab_name
@@ -1749,6 +1882,15 @@ def DrawInterface() -> None:
 		DrawText("Files are shared between instances.", 525, 397, SMALL_FONT, MUTED)
 		DrawButton(pygame.Rect(525, 445, 280, 48), "Install selected version", bool(SELECTED_VERSION) and not BUSY)
 
+
+	elif CURRENT_TAB == "settings":
+		DrawText("Launcher settings", 50, 169, TITLE_FONT)
+		DrawText("Launcher font", 55, 235, SMALL_FONT, MUTED)
+		font_name: str = CUSTOM_FONT_PATH.name if CUSTOM_FONT_PATH is not None else "Default font"
+		DrawText(font_name[:65], 55, 300, FONT)
+		DrawButton(pygame.Rect(55, 255, 250, 42), "Choose font file")
+		DrawButton(pygame.Rect(325, 255, 200, 42), "Reset to default")
+
 	elif CURRENT_TAB == "mods":
 		instance: dict | None = GetSelectedInstance()
 		DrawText("Mods", 50, 169, TITLE_FONT)
@@ -1777,7 +1919,7 @@ def DrawInterface() -> None:
 		elif not installed_mods:
 			DrawText("No mods found in this instance's mods folder.", 55, 515, SMALL_FONT, MUTED)
 
-	else:
+	elif CURRENT_TAB == "instances":
 		DrawText("Manage instances", 50, 169, TITLE_FONT)
 		DrawText("Each instance has separate worlds, mods and settings.", 52, 205, FONT, MUTED)
 		DrawInputField(
@@ -2032,6 +2174,7 @@ def Main() -> None:
 	LoadUsername()
 	SaveUsername()
 	LoadInstances()
+	LoadLauncherSettings()
 
 	if CheckForUpdates():
 		pygame.quit()
@@ -2108,6 +2251,7 @@ def Main() -> None:
 					"instances": pygame.Rect(295, 103, 130, 42),
 					"options": pygame.Rect(430, 103, 130, 42),
 					"mods": pygame.Rect(565, 103, 130, 42),
+					"settings": pygame.Rect(700, 103, 130, 42),
 				}
 				clicked_tab: str | None = next(
 					(name for name, rect in tab_rects.items() if rect.collidepoint(mouse_pos)),
@@ -2225,6 +2369,15 @@ def Main() -> None:
 							else:
 								SELECTED_INSTANCE_ID = instance["id"]
 								SaveInstances()
+
+				elif CURRENT_TAB == "settings":
+					ACTIVE_FIELD = ""
+					INSTANCE_NAME_ACTIVE = False
+					pygame.key.stop_text_input()
+					if pygame.Rect(55, 255, 250, 42).collidepoint(mouse_pos):
+						ChooseLauncherFont()
+					elif pygame.Rect(325, 255, 200, 42).collidepoint(mouse_pos):
+						ResetLauncherFont()
 
 				elif CURRENT_TAB == "mods":
 					ACTIVE_FIELD = ""
