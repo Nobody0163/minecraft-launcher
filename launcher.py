@@ -75,7 +75,7 @@ UPDATE_FILE: pathlib.Path = SCRIPT_PATH.with_suffix(SCRIPT_PATH.suffix + ".new")
 
 GITHUB_OWNER: str = "Nobody0163"
 GITHUB_REPOSITORY: str = "minecraft-launcher"
-LAUNCHER_VERSION: str = "1.4.0"
+LAUNCHER_VERSION: str = "1.4.1"
 GITHUB_RELEASE_API_URL: str = (
 	f"https://api.github.com/repos/{GITHUB_OWNER}/"
 	f"{GITHUB_REPOSITORY}/releases/latest"
@@ -357,10 +357,10 @@ def CheckForUpdates() -> bool:
 
 		release_version: str = str(release.get("tag_name", "")).lstrip("v")
 		current_parts: tuple[int, ...] = tuple(
-			int(part) for part in re.findall(r"\\d+", LAUNCHER_VERSION)
+			int(part) for part in re.findall(r"\d+", LAUNCHER_VERSION)
 		)
 		release_parts: tuple[int, ...] = tuple(
-			int(part) for part in re.findall(r"\\d+", release_version)
+			int(part) for part in re.findall(r"\d+", release_version)
 		)
 
 		if not release_parts or release_parts <= current_parts:
@@ -393,10 +393,10 @@ def CheckForUpdates() -> bool:
 
 		result: int = ctypes.windll.user32.MessageBoxW(
 			0,
-			f"A new launcher update is available!\\n\\n"
-			f"Current version: {LAUNCHER_VERSION}\\n"
-			f"New version: {release_version}\\n\\n"
-			f"Latest commit:\\n{commit_message}\\n\\n"
+			f"A new launcher update is available!\n\n"
+			f"Current version: {LAUNCHER_VERSION}\n"
+			f"New version: {release_version}\n\n"
+			f"Latest commit:\n{commit_message}\n\n"
 			f"Would you like to install it now?",
 			"Minecraft Launcher Update",
 			0x04 | 0x20,
@@ -447,7 +447,7 @@ def CheckForUpdates() -> bool:
 			shutil.rmtree(staging_dir, ignore_errors=True)
 			raise
 
-		updater_code: str = "\\n".join([
+		updater_code: str = "\n".join([
 			"import os",
 			"import pathlib",
 			"import shutil",
