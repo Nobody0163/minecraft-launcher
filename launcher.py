@@ -75,7 +75,7 @@ UPDATE_FILE: pathlib.Path = SCRIPT_PATH.with_suffix(SCRIPT_PATH.suffix + ".new")
 
 GITHUB_OWNER: str = "Nobody0163"
 GITHUB_REPOSITORY: str = "minecraft-launcher"
-LAUNCHER_VERSION: str = "1.4.1"
+LAUNCHER_VERSION: str = "1.4.2"
 GITHUB_RELEASE_API_URL: str = (
 	f"https://api.github.com/repos/{GITHUB_OWNER}/"
 	f"{GITHUB_REPOSITORY}/releases/latest"
@@ -109,6 +109,7 @@ ERROR: tuple[int, int, int] = (232, 91, 100)
 
 pygame.init()
 
+ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Nobody0163.MinecraftLauncher." + LAUNCHER_VERSION)
 SCREEN: pygame.Surface = pygame.display.set_mode((WIDTH, HEIGHT))
 pygame.display.set_caption("Minecraft Launcher")
 
