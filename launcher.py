@@ -75,7 +75,7 @@ UPDATE_FILE: pathlib.Path = SCRIPT_PATH.with_suffix(SCRIPT_PATH.suffix + ".new")
 
 GITHUB_OWNER: str = "Nobody0163"
 GITHUB_REPOSITORY: str = "minecraft-launcher"
-LAUNCHER_VERSION: str = "1.3.10"
+LAUNCHER_VERSION: str = "1.4.0"
 GITHUB_RELEASE_API_URL: str = (
 	f"https://api.github.com/repos/{GITHUB_OWNER}/"
 	f"{GITHUB_REPOSITORY}/releases/latest"
@@ -111,6 +111,13 @@ pygame.init()
 
 SCREEN: pygame.Surface = pygame.display.set_mode((WIDTH, HEIGHT))
 pygame.display.set_caption("Minecraft Launcher")
+
+ICON_PATH: pathlib.Path = BASE_DIR / "icon.png"
+if ICON_PATH.is_file():
+	try:
+		pygame.display.set_icon(pygame.image.load(str(ICON_PATH)))
+	except pygame.error as exception:
+		print(f"Could not load launcher icon: {exception}")
 
 CLOCK: pygame.time.Clock = pygame.time.Clock()
 
@@ -350,23 +357,20 @@ def CheckForUpdates() -> bool:
 
 		release_version: str = str(release.get("tag_name", "")).lstrip("v")
 		current_parts: tuple[int, ...] = tuple(
-			int(part) for part in re.findall(r"\d+", LAUNCHER_VERSION)
+			int(part) for part in re.findall(r"\\d+", LAUNCHER_VERSION)
 		)
-
 		release_parts: tuple[int, ...] = tuple(
-			int(part) for part in re.findall(r"\d+", release_version)
+			int(part) for part in re.findall(r"\\d+", release_version)
 		)
 
 		if not release_parts or release_parts <= current_parts:
 			return False
 
 		assets: list[dict] = release.get("assets", [])
-		asset: dict | None = next(
-			(item for item in assets if item.get("name") == SCRIPT_PATH.name),
-			None,
-		)
-
-		if asset is None:
+		asset_names: set[str] = {
+			str(asset.get("name", "")) for asset in assets
+		}
+		if SCRIPT_PATH.name not in asset_names:
 			print(
 				f"Update {release_version} is available, but the release "
 				f"does not contain an asset named {SCRIPT_PATH.name}."
@@ -389,56 +393,87 @@ def CheckForUpdates() -> bool:
 
 		result: int = ctypes.windll.user32.MessageBoxW(
 			0,
-			f"A new launcher update is available!\n\n"
-			f"Current version: {LAUNCHER_VERSION}\n"
-			f"New version: {release_version}\n\n"
-			f"Latest commit:\n{commit_message}\n\n"
+			f"A new launcher update is available!\\n\\n"
+			f"Current version: {LAUNCHER_VERSION}\\n"
+			f"New version: {release_version}\\n\\n"
+			f"Latest commit:\\n{commit_message}\\n\\n"
 			f"Would you like to install it now?",
 			"Minecraft Launcher Update",
 			0x04 | 0x20,
 		)
-
 		if result != 6:
 			return False
 
+		staging_dir: pathlib.Path = BASE_DIR / f".launcher-update-{release_version}"
+		if staging_dir.exists():
+			shutil.rmtree(staging_dir)
+		staging_dir.mkdir(parents=True, exist_ok=True)
+
 		SetStatus(f"Downloading launcher update {release_version}...")
-		update_response: requests.Response = SESSION.get(
-			asset["browser_download_url"],
-			timeout=(5, 30),
-		)
-		update_response.raise_for_status()
-		content: bytes = update_response.content
-		if not content:
-			raise RuntimeError("The downloaded launcher update is empty.")
+		try:
+			for index, asset in enumerate(assets, start=1):
+				asset_name: str = str(asset.get("name", ""))
+				if not asset_name or pathlib.PurePath(asset_name).name != asset_name:
+					raise RuntimeError(f"Invalid release asset name: {asset_name!r}")
 
-		compile(content.decode("utf-8-sig"), str(SCRIPT_PATH), "exec")
+				asset_path: pathlib.Path = staging_dir / asset_name
+				asset_response: requests.Response = SESSION.get(
+					asset["browser_download_url"],
+					timeout=(5, 60),
+				)
+				asset_response.raise_for_status()
+				content: bytes = asset_response.content
+				asset_response.close()
+				if not content:
+					raise RuntimeError(f"Downloaded release asset is empty: {asset_name}")
 
-		digest_info: str | None = asset.get("digest")
-		if digest_info and digest_info.startswith("sha256:"):
-			expected_digest: str = digest_info.removeprefix("sha256:")
-			actual_digest: str = hashlib.sha256(content).hexdigest()
-			if actual_digest.lower() != expected_digest.lower():
-				raise RuntimeError("Launcher update SHA-256 verification failed.")
+				digest_info: str | None = asset.get("digest")
+				if digest_info and digest_info.startswith("sha256:"):
+					expected_digest: str = digest_info.removeprefix("sha256:")
+					actual_digest: str = hashlib.sha256(content).hexdigest()
+					if actual_digest.lower() != expected_digest.lower():
+						raise RuntimeError(f"SHA-256 verification failed: {asset_name}")
 
-		UPDATE_FILE.write_bytes(content)
-		updater_code: str = "\n".join([
+				asset_path.write_bytes(content)
+				if asset_name == SCRIPT_PATH.name:
+					compile(content.decode("utf-8-sig"), str(SCRIPT_PATH), "exec")
+
+				SetStatus(
+					f"Downloading update assets: {index}/{len(assets)}",
+					progress=index / max(1, len(assets)),
+				)
+
+		except Exception:
+			shutil.rmtree(staging_dir, ignore_errors=True)
+			raise
+
+		updater_code: str = "\\n".join([
 			"import os",
 			"import pathlib",
+			"import shutil",
 			"import subprocess",
 			"import sys",
 			"import time",
 			"pid = int(sys.argv[1])",
-			"source = pathlib.Path(sys.argv[2])",
-			"target = pathlib.Path(sys.argv[3])",
-			"python = sys.argv[4]",
+			"source_dir = pathlib.Path(sys.argv[2])",
+			"target_dir = pathlib.Path(sys.argv[3])",
+			"script_name = sys.argv[4]",
+			"python = sys.argv[5]",
 			"while True:",
 			"    try:",
 			"        os.kill(pid, 0)",
 			"    except OSError:",
 			"        break",
 			"    time.sleep(0.25)",
-			"os.replace(source, target)",
-			"subprocess.Popen([python, str(target)], cwd=str(target.parent), close_fds=True)",
+			"for source in source_dir.iterdir():",
+			"    if source.is_file() and source.name != script_name:",
+			"        os.replace(source, target_dir / source.name)",
+		"script_source = source_dir / script_name",
+		"if not script_source.is_file():",
+		"    raise FileNotFoundError(script_source)",
+		"os.replace(script_source, target_dir / script_name)",
+		"shutil.rmtree(source_dir, ignore_errors=True)",
+		"subprocess.Popen([python, str(target_dir / script_name)], cwd=str(target_dir), close_fds=True)",
 		])
 
 		creation_flags: int = 0
@@ -451,8 +486,9 @@ def CheckForUpdates() -> bool:
 				"-c",
 				updater_code,
 				str(os.getpid()),
-				str(UPDATE_FILE),
-				str(SCRIPT_PATH),
+				str(staging_dir),
+				str(BASE_DIR),
+				SCRIPT_PATH.name,
 				sys.executable,
 			],
 			cwd=str(BASE_DIR),
