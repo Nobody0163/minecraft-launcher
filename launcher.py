@@ -75,7 +75,7 @@ UPDATE_FILE: pathlib.Path = SCRIPT_PATH.with_suffix(SCRIPT_PATH.suffix + ".new")
 
 GITHUB_OWNER: str = "Nobody0163"
 GITHUB_REPOSITORY: str = "minecraft-launcher"
-LAUNCHER_VERSION: str = "1.4.2"
+LAUNCHER_VERSION: str = "1.4.3"
 GITHUB_RELEASE_API_URL: str = (
 	f"https://api.github.com/repos/{GITHUB_OWNER}/"
 	f"{GITHUB_REPOSITORY}/releases/latest"
@@ -126,6 +126,7 @@ DEFAULT_FONT_PATH: str = "C:/Windows/Fonts/segoeui.ttf"
 DEFAULT_SEMIBOLD_FONT_PATH: str = "C:/Windows/Fonts/seguisb.ttf"
 FONT_SIZE_SCALE: float = 1.0
 CUSTOM_FONT_PATH: pathlib.Path | None = None
+CUSTOM_FONT_NAME: str = ""
 
 FONT: pygame.font.Font = pygame.font.Font(DEFAULT_FONT_PATH, 16)
 SMALL_FONT: pygame.font.Font = pygame.font.Font(DEFAULT_FONT_PATH, 13)
@@ -647,13 +648,14 @@ def SetStatus(
 
 def ApplyLauncherFont(font_path: pathlib.Path | None) -> None:
 	global FONT, SMALL_FONT, MEDIUM_FONT, TITLE_FONT, BUTTON_FONT
-	global FONT_SIZE_SCALE, CUSTOM_FONT_PATH
+	global FONT_SIZE_SCALE, CUSTOM_FONT_PATH, CUSTOM_FONT_NAME
 
 	if font_path is None:
 		regular_path: str = DEFAULT_FONT_PATH
 		semibold_path: str = DEFAULT_SEMIBOLD_FONT_PATH
 		FONT_SIZE_SCALE = 1.0
 		CUSTOM_FONT_PATH = None
+		CUSTOM_FONT_NAME = ""
 	else:
 		regular_path = str(font_path)
 		semibold_path = str(font_path)
@@ -670,6 +672,7 @@ def ApplyLauncherFont(font_path: pathlib.Path | None) -> None:
 		height_scale: float = default_height / max(1, custom_height)
 		FONT_SIZE_SCALE = max(0.55, min(1.35, min(width_scale, height_scale)))
 		CUSTOM_FONT_PATH = font_path
+		CUSTOM_FONT_NAME = custom_sample.name
 
 	def ScaledFont(path: str, size: int) -> pygame.font.Font:
 		return pygame.font.Font(path, max(8, round(size * FONT_SIZE_SCALE)))
@@ -1923,7 +1926,7 @@ def DrawInterface() -> None:
 	elif CURRENT_TAB == "settings":
 		DrawText("Launcher settings", 50, 169, TITLE_FONT)
 		DrawText("Launcher font", 55, 235, SMALL_FONT, MUTED)
-		font_name: str = CUSTOM_FONT_PATH.name if CUSTOM_FONT_PATH is not None else "Default font"
+		font_name: str = CUSTOM_FONT_NAME or "Default font"
 		DrawText(font_name[:65], 55, 300, FONT)
 		DrawButton(pygame.Rect(55, 255, 250, 42), "Choose font file")
 		DrawButton(pygame.Rect(325, 255, 200, 42), "Reset to default")
